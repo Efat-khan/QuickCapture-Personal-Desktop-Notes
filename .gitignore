@@ -25,3 +25,11 @@ dist-ssr
 
 # Installers built by electron-builder
 release
+
+# Google sign-in client of this build (copy from google-client.example.json)
+electron/google-client.json
+
+# Never commit Google client files or screenshots of them
+doc/
+google-client.json
+client_secret*.json

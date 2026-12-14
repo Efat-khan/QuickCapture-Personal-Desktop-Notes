@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AudioLines,
   Calendar,
+  Bell,
   Check,
   FileText,
   FolderOpen,
@@ -14,6 +15,7 @@ import {
   Pause,
   Play,
   Search,
+  Settings,
   Square,
   SquarePen,
   StickyNote,
@@ -24,6 +26,9 @@ import './App.css';
 import { NoteCard } from './components/NoteCard.jsx';
 import { LibraryPanel } from './components/LibraryPanel.jsx';
 import { TodoPanel } from './components/TodoPanel.jsx';
+import { ReminderPanel } from './components/ReminderPanel.jsx';
+import { SettingsPanel } from './components/SettingsPanel.jsx';
+import { WidgetLogo } from './components/WidgetLogo.jsx';
 import { toDayKey } from './lib/day.js';
 import { NoteEditor } from './components/NoteEditor.jsx';
 import { useVoiceRecorder } from './hooks/useVoiceRecorder.js';
@@ -38,6 +43,8 @@ const MODES = {
   voice: 'voice',
   library: 'library',
   todo: 'todo',
+  reminders: 'reminders',
+  settings: 'settings',
   dashboard: 'dashboard',
 };
 
@@ -49,6 +56,8 @@ const WINDOW_SIZE_FOR_MODE = {
   voice: 'voice',
   library: 'library',
   todo: 'todo',
+  reminders: 'reminders',
+  settings: 'settings',
   dashboard: 'dashboard',
 };
 
@@ -81,15 +90,24 @@ function App() {
   const recorder = useVoiceRecorder();
   // Where Cancel/Save in the text editor should return to (pill, popup or dashboard).
   const textReturnModeRef = useRef(MODES.pill);
+  // Where Back in Settings goes (widget or dashboard).
+  const settingsReturnRef = useRef(MODES.pill);
+  // Goes up when sync or a restore changes the data, to reload what is on screen.
+  const [dataVersion, setDataVersion] = useState(0);
 
   const isDashboard = mode === MODES.dashboard;
   const isLibrary = mode === MODES.library;
   const isPill = mode === MODES.pill;
   const [openTodayCount, setOpenTodayCount] = useState(0);
   const [shortcuts, setShortcuts] = useState({}); // { [action]: 'Ctrl+Alt+N' } for tooltips
+  const [dueReminderCount, setDueReminderCount] = useState(0);
+  // The widget shows only its logo until clicked.
+  const [expanded, setExpanded] = useState(false);
+  const [widgetLayout, setWidgetLayout] = useState({ side: 'right', placement: 'below' });
 
   const switchMode = useCallback((nextMode) => {
     setMode(nextMode);
+    setExpanded(false);
     api.app.setMode(WINDOW_SIZE_FOR_MODE[nextMode]).catch((error) => console.error('setMode failed', error));
   }, []);
 
@@ -114,7 +132,18 @@ function App() {
 
   const notify = useCallback((text, tone = 'success') => setToast({ text, tone, id: Date.now() }), []);
 
+  const openSettings = useCallback(
+    (returnTo) => {
+      settingsReturnRef.current = returnTo;
+      switchMode(MODES.settings);
+    },
+    [switchMode]
+  );
+  const closeSettings = useCallback(() => switchMode(settingsReturnRef.current), [switchMode]);
+
   /* ---------- effects ---------- */
+
+  useEffect(() => api.sync.onDataChanged(() => setDataVersion((version) => version + 1)), []);
 
   // Tray menu and global shortcuts. Subscribed once; the ref always points at the latest handler
   // (it needs current state, e.g. whether a recording is running). Assigned below, after the actions.
@@ -127,24 +156,31 @@ function App() {
     return () => clearTimeout(timer);
   }, [toast]);
 
-  // On the widget, a message is shown outside the bar: the window grows to make room
-  // (below the bar, or above it when the widget sits at the bottom of the screen).
-  const pillToastVisible = mode === MODES.pill && toast !== null;
-  const [toastPlacement, setToastPlacement] = useState('below');
+  // The widget window is only as big as what it shows, so tell the main process when that changes:
+  // the feature bar (opened by the user, or recording controls) and messages shown outside it.
+  const isRecordingBar = recorder.status !== 'idle' && recorder.status !== 'error';
+  const widgetOpen = expanded || isRecordingBar;
+  const widgetToast = isPill && toast !== null;
   useEffect(() => {
-    if (!pillToastVisible) return undefined;
+    if (!isPill) return undefined;
     let active = true;
     api.app
-      .setPillToast(true)
-      .then((result) => {
-        if (active && result?.placement) setToastPlacement(result.placement);
+      .setWidget({ open: widgetOpen, toast: widgetToast })
+      .then((layout) => {
+        if (active && layout) setWidgetLayout(layout);
       })
       .catch(() => {});
     return () => {
       active = false;
-      api.app.setPillToast(false).catch(() => {});
     };
-  }, [pillToastVisible]);
+  }, [isPill, widgetOpen, widgetToast]);
+
+  // Clicking anywhere else closes the features again, like a menu.
+  useEffect(() => {
+    const collapse = () => setExpanded(false);
+    window.addEventListener('blur', collapse);
+    return () => window.removeEventListener('blur', collapse);
+  }, []);
 
   useEffect(() => {
     const timer = setTimeout(() => setDebouncedSearch(search.trim()), SEARCH_DEBOUNCE_MS);
@@ -167,7 +203,7 @@ function App() {
     return () => {
       cancelled = true;
     };
-  }, [isDashboard, debouncedSearch, filter, notify]);
+  }, [isDashboard, debouncedSearch, filter, notify, dataVersion]);
 
   // Library window: one query for both tabs, reloaded each time it opens so new items show up.
   useEffect(() => {
@@ -184,7 +220,7 @@ function App() {
     return () => {
       cancelled = true;
     };
-  }, [isLibrary, notify]);
+  }, [isLibrary, notify, dataVersion]);
 
   const libraryNotes = useMemo(() => (library ?? []).filter((note) => note.note_type === 'text'), [library]);
   const libraryRecordings = useMemo(() => (library ?? []).filter((note) => note.note_type === 'audio'), [library]);
@@ -210,6 +246,25 @@ function App() {
     return () => {
       cancelled = true;
     };
+  }, [isPill, dataVersion]);
+
+  // Badge on the widget's bell: reminders that are due and not yet marked as done.
+  useEffect(() => {
+    if (!isPill) return undefined;
+    let cancelled = false;
+    const refresh = () =>
+      api.reminders
+        .due()
+        .then((list) => {
+          if (!cancelled) setDueReminderCount(list.length);
+        })
+        .catch(() => {});
+    refresh();
+    const unsubscribe = api.reminders.onChanged(refresh);
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
   }, [isPill]);
 
   /* ---------- actions ---------- */
@@ -231,8 +286,15 @@ function App() {
     setSaving(true);
     try {
       const title = textTitle.trim() || 'Untitled';
-      if (editingNote !== null) {
-        await api.notes.update(editingNote.id, { title, content: textContent });
+      // null when the note was deleted on another PC while it was open: save it as a new one.
+      const updated =
+        editingNote !== null &&
+        (await api.notes.update(
+          editingNote.id,
+          { title, content: textContent },
+          { title: editingNote.title, content: editingNote.content ?? '' }
+        ));
+      if (updated) {
         notify('Note updated');
       } else {
         await api.notes.create({ title, content: textContent, note_type: 'text' });
@@ -281,6 +343,7 @@ function App() {
   /* Quick recording straight from the floating widget: mic starts it, stop saves it. */
 
   const startQuickRecording = async () => {
+    setExpanded(false); // the widget returns to just the logo once the recording is over
     const error = await recorder.start();
     if (error) {
       notify(error, 'error');
@@ -364,11 +427,13 @@ function App() {
       if (event.key !== 'Escape') return;
       if (mode === MODES.text) closeTextEditor();
       else if (mode === MODES.voice) closeVoiceRecorder();
-      else if (mode === MODES.popup || mode === MODES.library || mode === MODES.todo) switchMode(MODES.pill);
+      else if (mode === MODES.settings) closeSettings();
+      else if ([MODES.popup, MODES.library, MODES.todo, MODES.reminders].includes(mode)) switchMode(MODES.pill);
+      else if (mode === MODES.pill) setExpanded(false);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [mode, closeTextEditor, closeVoiceRecorder, switchMode]);
+  }, [mode, closeTextEditor, closeVoiceRecorder, closeSettings, switchMode]);
 
   const handleAppAction = (action) => {
     switch (action) {
@@ -389,6 +454,12 @@ function App() {
         break;
       case 'open-library':
         switchMode(MODES.library);
+        break;
+      case 'open-reminders':
+        switchMode(MODES.reminders);
+        break;
+      case 'open-settings':
+        if (mode !== MODES.settings) openSettings(mode === MODES.dashboard ? mode : MODES.pill);
         break;
       case 'open-voice':
         switchMode(MODES.voice);
@@ -473,38 +544,67 @@ function App() {
     </div>
   );
 
+  // On the closed widget the logo carries the most urgent count: due reminders, else open tasks.
+  let logoBadge = null;
+  let logoHint = 'click to open';
+  if (dueReminderCount > 0) {
+    logoBadge = { count: dueReminderCount, due: true };
+    logoHint = `${dueReminderCount} ${dueReminderCount === 1 ? 'reminder' : 'reminders'} due`;
+  } else if (openTodayCount > 0) {
+    logoBadge = { count: openTodayCount, due: false };
+    logoHint = `${openTodayCount} ${openTodayCount === 1 ? 'task' : 'tasks'} left today`;
+  }
+
   const pill = (
-    <div className="pill-root drag-region">
-      <span className="pill-logo" title="QuickCapture (drag to move)">
-        <AudioLines size={14} />
-      </span>
-      <div className="pill-actions no-drag">
-        <button className="pill-btn" onClick={() => openTextEditor(MODES.pill)} title={withShortcut('New text note', 'open-text')} aria-label="New text note">
-          <SquarePen size={15} />
-        </button>
-        <button className="pill-btn" onClick={startQuickRecording} title={withShortcut('Start recording', 'toggle-recording')} aria-label="Start recording">
-          <Mic size={15} />
-        </button>
-        <button
-          className="pill-btn"
-          onClick={() => switchMode(MODES.todo)}
-          title={withShortcut(openTodayCount ? `To-do (${openTodayCount} left today)` : 'To-do', 'open-todo')}
-          aria-label="To-do"
-        >
-          <ListTodo size={15} />
-          {openTodayCount > 0 && <span className="pill-badge">{openTodayCount > 99 ? '99+' : openTodayCount}</span>}
-        </button>
-        <button className="pill-btn" onClick={() => switchMode(MODES.library)} title={withShortcut('Notes & recordings', 'open-library')} aria-label="Library">
-          <LibraryBig size={15} />
-        </button>
-        <span className="pill-divider" />
-        <button className="pill-ctl" onClick={minimizeWindow} title="Minimize" aria-label="Minimize">
-          <Minus size={13} />
-        </button>
-        <button className="pill-ctl close" onClick={() => api.app.hideWidget()} title="Hide to tray" aria-label="Hide to tray">
-          <X size={13} />
-        </button>
-      </div>
+    <div className={expanded ? 'pill-root drag-region' : 'widget-closed'}>
+      <WidgetLogo
+        expanded={expanded}
+        badge={expanded ? null : logoBadge}
+        title={expanded ? 'Close (drag to move)' : `QuickCapture: ${logoHint}`}
+        onToggle={() => setExpanded((value) => !value)}
+        onLayout={setWidgetLayout}
+      />
+      {expanded && (
+        <div className="pill-actions no-drag">
+          <button className="pill-btn" onClick={() => openTextEditor(MODES.pill)} title={withShortcut('New text note', 'open-text')} aria-label="New text note">
+            <SquarePen size={15} />
+          </button>
+          <button className="pill-btn" onClick={startQuickRecording} title={withShortcut('Start recording', 'toggle-recording')} aria-label="Start recording">
+            <Mic size={15} />
+          </button>
+          <button
+            className="pill-btn"
+            onClick={() => switchMode(MODES.todo)}
+            title={withShortcut(openTodayCount ? `To-do (${openTodayCount} left today)` : 'To-do', 'open-todo')}
+            aria-label="To-do"
+          >
+            <ListTodo size={15} />
+            {openTodayCount > 0 && <span className="pill-badge">{openTodayCount > 99 ? '99+' : openTodayCount}</span>}
+          </button>
+          <button className="pill-btn" onClick={() => switchMode(MODES.library)} title={withShortcut('Notes & recordings', 'open-library')} aria-label="Library">
+            <LibraryBig size={15} />
+          </button>
+          <button
+            className="pill-btn"
+            onClick={() => switchMode(MODES.reminders)}
+            title={withShortcut(dueReminderCount ? `Reminders (${dueReminderCount} due)` : 'Reminders', 'open-reminders')}
+            aria-label="Reminders"
+          >
+            <Bell size={15} />
+            {dueReminderCount > 0 && <span className="pill-badge due">{dueReminderCount > 99 ? '99+' : dueReminderCount}</span>}
+          </button>
+          <span className="pill-divider" />
+          <button className="pill-ctl" onClick={() => openSettings(MODES.pill)} title="Settings" aria-label="Settings">
+            <Settings size={13} />
+          </button>
+          <button className="pill-ctl" onClick={minimizeWindow} title="Minimize" aria-label="Minimize">
+            <Minus size={13} />
+          </button>
+          <button className="pill-ctl close" onClick={() => api.app.hideWidget()} title="Hide to tray" aria-label="Hide to tray">
+            <X size={13} />
+          </button>
+        </div>
+      )}
     </div>
   );
 
@@ -612,7 +712,10 @@ function App() {
           </button>
         </nav>
         <div className="local-hint">
-          <span>Data stored locally</span>
+          <span>Data stored on this PC</span>
+          <button onClick={() => openSettings(MODES.dashboard)} title="Google sync, backup and other options">
+            <Settings size={14} /> Settings
+          </button>
           <button onClick={openDataFolder} title="Open the folder with your database and recordings">
             <FolderOpen size={14} /> Open saved files
           </button>
@@ -654,12 +757,15 @@ function App() {
   );
 
   return (
-    <main className={`app mode-${mode}${pillToastVisible ? ` toast-${toastPlacement}` : ''}`}>
-      {mode === MODES.pill && (recorder.status === 'idle' || recorder.status === 'error' ? pill : pillRecordingBar)}
+    <main
+      className={`app mode-${mode}${isPill ? ` side-${widgetLayout.side}` : ''}${widgetToast ? ` toast-${widgetLayout.placement}` : ''}`}
+    >
+      {isPill && (isRecordingBar ? pillRecordingBar : pill)}
       {mode === MODES.popup && popup}
       {mode === MODES.text && textEditor}
       {mode === MODES.voice && voiceRecorder}
       {mode === MODES.todo && <TodoPanel notify={notify} onClose={() => switchMode(MODES.pill)} />}
+      {mode === MODES.reminders && <ReminderPanel notify={notify} onClose={() => switchMode(MODES.pill)} />}
       {isLibrary && (
         <LibraryPanel
           tab={libraryTab}
@@ -680,6 +786,7 @@ function App() {
           onClose={() => switchMode(MODES.pill)}
         />
       )}
+      {mode === MODES.settings && <SettingsPanel notify={notify} onClose={closeSettings} />}
       {isDashboard && dashboard}
       {toast && (
         <div key={toast.id} className={`toast ${toast.tone}`}>

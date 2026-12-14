@@ -26,6 +26,7 @@ function getStatements() {
       RETURNING *
     `),
     remove: db.prepare('DELETE FROM notes WHERE id = ? RETURNING *'),
+    get: db.prepare('SELECT * FROM notes WHERE id = ?'),
   };
   return statements;
 }
@@ -71,7 +72,24 @@ function createNote(note) {
   );
 }
 
-function updateNote(id, updates) {
+/**
+ * `base` is the note as the editor opened it. If sync changed the note since then, the changed
+ * version is kept as a separate note instead of being silently overwritten.
+ */
+function keepOtherEdit(id, updates, base) {
+  const current = getStatements().get.get(id);
+  if (!current) return;
+  const changedElsewhere = current.title !== base.title || (current.content ?? '') !== (base.content ?? '');
+  const overwritten =
+    current.title !== (updates.title ?? current.title) || (current.content ?? '') !== (updates.content ?? current.content ?? '');
+  if (!changedElsewhere || !overwritten) return;
+
+  const suffix = ' (conflict copy)';
+  getStatements().insert.get({ ...current, title: current.title.slice(0, 200 - suffix.length) + suffix });
+}
+
+function updateNote(id, updates, base) {
+  if (base) keepOtherEdit(id, updates, base);
   const hasContent = updates.content !== undefined;
   return normalizeRow(
     getStatements().update.get({

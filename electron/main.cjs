@@ -19,8 +19,13 @@ const { runMigrations } = require('./database/migrations.cjs');
 const { closeDb } = require('./database/connection.cjs');
 const notes = require('./database/noteRepository.cjs');
 const todos = require('./database/todoRepository.cjs');
+const reminders = require('./database/reminderRepository.cjs');
+const reminderScheduler = require('./services/reminderScheduler.cjs');
+const { showReminderAlert, getReminderAlertWindow, closeReminderAlert } = require('./services/reminderAlertWindow.cjs');
 const audio = require('./services/audioService.cjs');
 const { getSetting, setSetting } = require('./services/settings.cjs');
+const syncService = require('./services/sync/syncService.cjs');
+const { MAX_TITLE_LENGTH, MAX_CONTENT_LENGTH, MAX_TODO_LENGTH, MAX_AUDIO_BYTES } = require('./limits.cjs');
 const { isLaunchAtLoginEnabled, setLaunchAtLogin } = require('./services/startup.cjs');
 
 const DEV_SERVER_URL = 'http://localhost:5173';
@@ -32,20 +37,22 @@ const AUDIO_SCHEME = 'qc-audio';
 const APP_USER_MODEL_ID = 'com.efatkhan.quickcapture';
 const ASSETS_DIR = path.join(__dirname, 'assets');
 
-const MAX_TITLE_LENGTH = 200;
-const MAX_CONTENT_LENGTH = 1_000_000;
 const MAX_SEARCH_LENGTH = 200;
-const MAX_AUDIO_BYTES = 512 * 1024 * 1024;
-const MAX_TODO_LENGTH = 500;
 const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+// Matches the #hash that src/main.jsx uses to render the reminder pop-up instead of the app.
+const REMINDER_ALERT_HASH = 'reminder-alert';
 
 const windowModes = {
-  pill: { width: 232, height: 44, resizable: false, alwaysOnTop: true },
+  // The widget's resting size: just the logo. It grows while open (see widgetBounds).
+  pill: { width: 44, height: 44, resizable: false, alwaysOnTop: true },
   todo: { width: 420, height: 560, resizable: false, alwaysOnTop: true },
+  reminders: { width: 420, height: 560, resizable: false, alwaysOnTop: true },
   popup: { width: 460, height: 300, resizable: false, alwaysOnTop: true },
   editor: { width: 520, height: 420, resizable: false, alwaysOnTop: true },
   voice: { width: 520, height: 420, resizable: false, alwaysOnTop: true },
   library: { width: 460, height: 560, resizable: false, alwaysOnTop: true },
+  // Not on top, so it doesn't cover the browser window used to sign in to Google.
+  settings: { width: 420, height: 560, resizable: false, alwaysOnTop: false },
   // The dashboard is a normal window: pinning a 1080x760 window above everything else gets in the way.
   dashboard: { width: 1080, height: 760, resizable: true, alwaysOnTop: false },
 };
@@ -70,14 +77,20 @@ const SHORTCUTS = [
   { action: 'toggle-recording', accelerator: 'CommandOrControl+Alt+R', label: 'Start / Stop Recording', focus: false },
   { action: 'open-todo', accelerator: 'CommandOrControl+Alt+T', label: "Today's To-do List" },
   { action: 'open-library', accelerator: 'CommandOrControl+Alt+L', label: 'Notes & Recordings' },
+  { action: 'open-reminders', accelerator: 'CommandOrControl+Alt+M', label: 'Reminders' },
   { action: 'toggle-widget', accelerator: 'CommandOrControl+Alt+Space', label: 'Show / Hide Widget' },
 ];
 let failedShortcuts = [];
 
-// The widget bar is only 44px tall, so to show a message *under* it the (transparent) window is
-// briefly made taller. If there is no room below, it grows upwards and the message goes above.
-const PILL_TOAST_SPACE = 44;
-let pillToast = null; // { placement: 'below' | 'above' } while the widget window is enlarged
+// The widget is only its logo until clicked. Its (transparent) window is just big enough for what is
+// showing: wider for the feature bar or a message, taller while a message is shown under it.
+// It opens to the right and downwards, or the other way when it sits at that edge of the screen.
+const LOGO_SIZE = windowModes.pill.width;
+const WIDGET_BAR_WIDTH = 304;
+const WIDGET_TOAST_SPACE = 44;
+const CLOSED_WIDGET = { open: false, toast: false, side: 'right', placement: 'below' };
+let widget = { ...CLOSED_WIDGET };
+let widgetDrag = null; // { cursor, logo } while the widget is being dragged by its logo
 
 /* ---------- window state ---------- */
 
@@ -111,16 +124,27 @@ function writeWindowState() {
   }
 }
 
+/** Where the logo is within the widget window: the point the widget is anchored to. */
+function logoPosition({ x, y, width, height }) {
+  return {
+    x: widget.side === 'left' ? x + width - LOGO_SIZE : x,
+    y: widget.placement === 'above' ? y + height - LOGO_SIZE : y,
+  };
+}
+
+function setCompactPosition(position) {
+  compactPosition = position;
+  // Called continuously while dragging; write once the window settles.
+  clearTimeout(saveStateTimer);
+  saveStateTimer = setTimeout(writeWindowState, 500);
+}
+
 function rememberCompactPosition() {
   // Only the user dragging the window counts. Moves made by the app (e.g. nudging the editor up so
   // it fits on screen) must not change where the widget goes back to.
   if (applyingBounds || !mainWindow || mainWindow.isDestroyed() || currentMode === 'dashboard') return;
-  const [x, y] = mainWindow.getPosition();
-  // While enlarged upwards for a message, the bar sits PILL_TOAST_SPACE below the window's top.
-  compactPosition = { x, y: y + (pillToast?.placement === 'above' ? PILL_TOAST_SPACE : 0) };
-  // 'move' fires continuously while dragging; write once the window settles.
-  clearTimeout(saveStateTimer);
-  saveStateTimer = setTimeout(writeWindowState, 500);
+  const bounds = mainWindow.getBounds();
+  setCompactPosition(currentMode === 'pill' ? logoPosition(bounds) : { x: bounds.x, y: bounds.y });
 }
 
 /* ---------- window modes ---------- */
@@ -129,7 +153,6 @@ function clamp(value, min, max) {
   return Math.min(Math.max(value, min), Math.max(min, max));
 }
 
-/** Enlarges (show=true) or restores (show=false) the widget window around a message. */
 /** Moves/resizes the window without it counting as a user move. */
 function applyBounds(bounds) {
   applyingBounds = true;
@@ -145,35 +168,60 @@ function applyBounds(bounds) {
   }
 }
 
-function setPillToastSpace(show) {
-  if (!mainWindow || mainWindow.isDestroyed() || currentMode !== 'pill') return { placement: null };
-  if (show === Boolean(pillToast)) return { placement: pillToast?.placement ?? null };
+/** Sizes the widget window for its current state, keeping the logo where the user put it. */
+function layoutWidget() {
+  const anchor = compactPosition ?? logoPosition(mainWindow.getBounds());
+  const { workArea } = screen.getDisplayMatching({ ...anchor, width: LOGO_SIZE, height: LOGO_SIZE });
+  const x = clamp(anchor.x, workArea.x, workArea.x + workArea.width - LOGO_SIZE);
+  const y = clamp(anchor.y, workArea.y, workArea.y + workArea.height - LOGO_SIZE);
+  const width = widget.open || widget.toast ? WIDGET_BAR_WIDTH : LOGO_SIZE;
+  const height = widget.toast ? LOGO_SIZE + WIDGET_TOAST_SPACE : LOGO_SIZE;
+  widget.side = x + width <= workArea.x + workArea.width ? 'right' : 'left';
+  widget.placement = y + height <= workArea.y + workArea.height ? 'below' : 'above';
+  applyBounds({
+    x: widget.side === 'right' ? x : x + LOGO_SIZE - width,
+    y: widget.placement === 'below' ? y : y + LOGO_SIZE - height,
+    width,
+    height,
+  });
+  return { side: widget.side, placement: widget.placement };
+}
 
-  const { width, height } = windowModes.pill;
-  const bounds = mainWindow.getBounds();
-  let y;
-  if (show) {
-    const { workArea } = screen.getDisplayMatching(bounds);
-    const fitsBelow = bounds.y + height + PILL_TOAST_SPACE <= workArea.y + workArea.height;
-    // Set before moving: the 'move' handler uses it to keep remembering the bar's own position.
-    pillToast = { placement: fitsBelow ? 'below' : 'above' };
-    y = fitsBelow ? bounds.y : bounds.y - PILL_TOAST_SPACE;
-  } else {
-    y = pillToast.placement === 'above' ? bounds.y + PILL_TOAST_SPACE : bounds.y;
-    pillToast = null;
+/** The UI says whether the feature bar and/or a message are showing. */
+function setWidgetState(state) {
+  if (!mainWindow || mainWindow.isDestroyed() || currentMode !== 'pill') return null;
+  widget.open = Boolean(state?.open);
+  widget.toast = Boolean(state?.toast);
+  return layoutWidget();
+}
+
+/** Dragging by the logo. The UI only reports the phase; positions come from the system cursor. */
+function dragWidget(phase) {
+  if (!mainWindow || mainWindow.isDestroyed() || currentMode !== 'pill') return null;
+  const cursor = screen.getCursorScreenPoint();
+  if (phase === 'start') {
+    widgetDrag = { cursor, logo: logoPosition(mainWindow.getBounds()) };
+    return null;
   }
-
-  applyBounds({ x: bounds.x, y, width, height: show ? height + PILL_TOAST_SPACE : height });
-  return { placement: pillToast?.placement ?? null };
+  if (!widgetDrag) return null;
+  setCompactPosition({
+    x: widgetDrag.logo.x + cursor.x - widgetDrag.cursor.x,
+    y: widgetDrag.logo.y + cursor.y - widgetDrag.cursor.y,
+  });
+  const layout = layoutWidget();
+  if (phase === 'end') {
+    widgetDrag = null;
+    setCompactPosition(logoPosition(mainWindow.getBounds())); // keep the on-screen position
+  }
+  return layout;
 }
 
 function setWindowMode(mode) {
   const config = windowModes[mode];
   if (!config || !mainWindow || mainWindow.isDestroyed()) return false;
-  // Leaving the widget while it shows a message: put the bar back first so positions stay right.
-  if (pillToast) setPillToastSpace(false);
-
   const previousMode = currentMode;
+  // Every visit to the widget starts as just the logo; the UI then says if more should show.
+  if (mode !== 'pill' || previousMode !== 'pill') widget = { ...CLOSED_WIDGET };
   const current = mainWindow.getBounds();
   const { workArea } = screen.getDisplayMatching(current);
   const width = Math.min(config.width, workArea.width);
@@ -191,13 +239,14 @@ function setWindowMode(mode) {
     ({ x, y } = compactPosition);
   }
 
-  // Keep the whole window visible, e.g. when the pill sits at the bottom edge and expands.
+  // Keep the whole window visible, e.g. when the widget sits at the bottom edge and a panel opens.
   x = clamp(x, workArea.x, workArea.x + workArea.width - width);
   y = clamp(y, workArea.y, workArea.y + workArea.height - height);
 
   currentMode = mode;
   if (config.resizable) mainWindow.setResizable(true);
-  applyBounds({ x, y, width, height });
+  if (mode === 'pill') layoutWidget();
+  else applyBounds({ x, y, width, height });
   if (!config.resizable) mainWindow.setResizable(false);
   mainWindow.setAlwaysOnTop(config.alwaysOnTop);
   return true;
@@ -240,10 +289,58 @@ function sendToRenderer(channel, payload) {
   mainWindow.webContents.send(channel, payload);
 }
 
+/** Same restrictions for every window: it never opens new windows or leaves its own page. */
+function lockDownNavigation(window) {
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  window.webContents.on('will-navigate', (event, url) => {
+    if (url !== window.webContents.getURL()) event.preventDefault();
+  });
+}
+
+function loadRenderer(window, hash) {
+  if (isDev) {
+    window.loadURL(hash ? `${DEV_SERVER_URL}#${hash}` : DEV_SERVER_URL);
+  } else {
+    window.loadFile(path.join(__dirname, '..', 'dist', 'index.html'), hash ? { hash } : undefined);
+  }
+}
+
+/* ---------- reminders ---------- */
+
+function openReminderAlert() {
+  showReminderAlert({
+    preload: path.join(__dirname, 'preload.cjs'),
+    icon: path.join(ASSETS_DIR, 'icon.png'),
+    load: (window) => {
+      lockDownNavigation(window);
+      loadRenderer(window, REMINDER_ALERT_HASH);
+    },
+  });
+}
+
+/** Tells every window to reload its reminders. */
+function broadcastReminders() {
+  sendToRenderer('reminders:changed');
+  getReminderAlertWindow()?.webContents.send('reminders:changed');
+}
+
+function onRemindersDue() {
+  openReminderAlert();
+  broadcastReminders();
+}
+
+/** Call after any change made by the user: re-arms the timer and refreshes the windows. */
+function afterReminderChange() {
+  reminderScheduler.check();
+  if (reminders.listDue().length === 0) closeReminderAlert();
+  broadcastReminders();
+}
+
 function createMainWindow() {
   const state = readWindowState();
   if (Number.isFinite(state.x)) compactPosition = { x: state.x, y: state.y };
   currentMode = 'pill';
+  widget = { ...CLOSED_WIDGET };
 
   mainWindow = new BrowserWindow({
     width: windowModes.pill.width,
@@ -273,6 +370,8 @@ function createMainWindow() {
     const [x, y] = mainWindow.getPosition();
     compactPosition = { x, y };
   }
+  // A widget saved beyond a screen edge (e.g. after a resolution change) must still be fully visible.
+  setWindowMode('pill');
 
   mainWindow.once('ready-to-show', () => {
     if (startHidden) {
@@ -282,17 +381,8 @@ function createMainWindow() {
     mainWindow?.show();
   });
 
-  // This app never needs to open new windows or leave its own page.
-  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  mainWindow.webContents.on('will-navigate', (event, url) => {
-    if (url !== mainWindow.webContents.getURL()) event.preventDefault();
-  });
-
-  if (isDev) {
-    mainWindow.loadURL(DEV_SERVER_URL);
-  } else {
-    mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
-  }
+  lockDownNavigation(mainWindow);
+  loadRenderer(mainWindow);
 
   mainWindow.on('move', rememberCompactPosition);
   mainWindow.on('close', (event) => {
@@ -306,6 +396,35 @@ function createMainWindow() {
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
+}
+
+/* ---------- settings ---------- */
+
+function readSettings() {
+  return {
+    launchAtLogin: isLaunchAtLoginEnabled(),
+    shortcutsEnabled: getSetting('shortcutsEnabled'),
+    syncRecordings: getSetting('syncRecordings'),
+  };
+}
+
+/** Used by both the tray menu and the Settings window, so the two stay in step. */
+function applySetting(key, value) {
+  const enabled = Boolean(value);
+  if (key === 'launchAtLogin') {
+    setLaunchAtLogin(enabled);
+  } else if (key === 'shortcutsEnabled') {
+    setSetting(key, enabled);
+    registerShortcuts();
+  } else if (key === 'syncRecordings') {
+    setSetting(key, enabled);
+    syncService.scheduleSync();
+  } else {
+    throw new Error('Unknown setting');
+  }
+  refreshTrayMenu();
+  sendToRenderer('settings:changed');
+  return readSettings();
 }
 
 /* ---------- tray ---------- */
@@ -334,6 +453,7 @@ function buildTrayMenu() {
     { label: 'Voice Recorder…', click: () => runAction('open-voice') },
     item("Today's To-do List", 'open-todo'),
     item('Notes && Recordings', 'open-library'),
+    item('Reminders', 'open-reminders'),
     { type: 'separator' },
     item('Show / Hide Widget', 'toggle-widget'),
     { type: 'separator' },
@@ -341,21 +461,15 @@ function buildTrayMenu() {
       label: process.platform === 'darwin' ? 'Open at Login' : 'Start with Windows',
       type: 'checkbox',
       checked: isLaunchAtLoginEnabled(),
-      click: (menuItem) => {
-        setLaunchAtLogin(menuItem.checked);
-        refreshTrayMenu();
-      },
+      click: (menuItem) => applySetting('launchAtLogin', menuItem.checked),
     },
     {
       label: 'Keyboard Shortcuts',
       type: 'checkbox',
       checked: getSetting('shortcutsEnabled'),
-      click: (menuItem) => {
-        setSetting('shortcutsEnabled', menuItem.checked);
-        registerShortcuts();
-        refreshTrayMenu();
-      },
+      click: (menuItem) => applySetting('shortcutsEnabled', menuItem.checked),
     },
+    { label: 'Settings…', click: () => runAction('open-settings') },
     { type: 'separator' },
     { label: 'Exit Application', click: () => app.quit() },
   ]);
@@ -412,7 +526,7 @@ function displayAccelerator(accelerator) {
 
 function parseId(value) {
   const id = Number(value);
-  if (!Number.isInteger(id) || id <= 0) throw new Error('Invalid note id');
+  if (!Number.isInteger(id) || id <= 0) throw new Error('Invalid id');
   return id;
 }
 
@@ -436,13 +550,57 @@ function parseTodoText(value) {
   return text;
 }
 
+function parseReminderText(value) {
+  if (typeof value !== 'string') throw new Error('Invalid reminder');
+  const text = value.trim();
+  if (!text) throw new Error('Reminder is empty');
+  if (text.length > MAX_TODO_LENGTH) throw new Error('Reminder is too long');
+  return text;
+}
+
+/** Accepts a date-time string in the future and returns it as a UTC ISO string. */
+function parseReminderTime(value) {
+  const time = typeof value === 'string' ? Date.parse(value) : Number.NaN;
+  if (!Number.isFinite(time)) throw new Error('Invalid date or time');
+  if (time <= Date.now()) throw new Error('Pick a time in the future');
+  return new Date(time).toISOString();
+}
+
 function toBuffer(data) {
   if (data instanceof ArrayBuffer) return Buffer.from(data);
   if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
   return null;
 }
 
+/** Like ipcMain.handle, for actions that change data: they are sent to Google Drive soon after. */
+function handleChange(channel, handler) {
+  ipcMain.handle(channel, async (...args) => {
+    const result = await handler(...args);
+    syncService.scheduleSync();
+    return result;
+  });
+}
+
 function registerIpcHandlers() {
+  ipcMain.handle('settings:get', readSettings);
+  ipcMain.handle('settings:set', (_event, key, value) => applySetting(key, value));
+
+  /* Google sync */
+  ipcMain.handle('sync:status', () => syncService.getStatus());
+  ipcMain.handle('sync:sign-in', async () => {
+    const result = await syncService.signIn();
+    showWindow(); // come back from the browser
+    return result;
+  });
+  ipcMain.handle('sync:cancel-sign-in', () => syncService.cancelSignIn());
+  ipcMain.handle('sync:sign-out', () => syncService.signOut());
+  ipcMain.handle('sync:now', () => syncService.syncNow());
+  ipcMain.handle('sync:list-backups', () => syncService.listBackups());
+  ipcMain.handle('sync:restore', (_event, backupId) => {
+    if (typeof backupId !== 'string' || !backupId) throw new Error('Invalid backup');
+    return syncService.restore(backupId);
+  });
+
   ipcMain.handle('app:set-mode', (_event, mode) => ({ ok: setWindowMode(mode) }));
 
   // Active shortcuts, for showing them in tooltips: { [action]: 'Ctrl+Alt+N' }
@@ -457,9 +615,10 @@ function registerIpcHandlers() {
     return { ok: true };
   });
 
-  // Minimize to the taskbar (restored from the taskbar or by clicking the tray icon).
-  ipcMain.handle('app:pill-toast', (_event, show) => setPillToastSpace(Boolean(show)));
+  ipcMain.handle('app:set-widget', (_event, state) => setWidgetState(state));
+  ipcMain.handle('app:drag-widget', (_event, phase) => dragWidget(phase));
 
+  // Minimize to the taskbar (restored from the taskbar or by clicking the tray icon).
   ipcMain.handle('app:minimize', () => {
     mainWindow?.minimize();
     return { ok: true };
@@ -498,7 +657,7 @@ function registerIpcHandlers() {
   });
 
   // Only text notes can be created directly; audio notes are created by audio:save with a path we generated.
-  ipcMain.handle('notes:create', (_event, payload) => {
+  handleChange('notes:create', (_event, payload) => {
     if (payload?.note_type !== 'text') throw new Error('Invalid note type');
     return notes.createNote({
       note_type: 'text',
@@ -508,16 +667,22 @@ function registerIpcHandlers() {
     });
   });
 
-  ipcMain.handle('notes:update', (_event, id, payload) => {
+  handleChange('notes:update', (_event, id, payload, base) => {
     const updates = {
       title: optionalString(payload?.title, MAX_TITLE_LENGTH, 'title'),
       content: payload?.content === null ? null : optionalString(payload?.content, MAX_CONTENT_LENGTH, 'content'),
       is_favorite: payload?.is_favorite === undefined ? undefined : Boolean(payload.is_favorite),
     };
-    return notes.updateNote(parseId(id), updates);
+    const original = base
+      ? {
+          title: optionalString(base.title, MAX_TITLE_LENGTH, 'title') ?? '',
+          content: optionalString(base.content, MAX_CONTENT_LENGTH, 'content') ?? '',
+        }
+      : undefined;
+    return notes.updateNote(parseId(id), updates, original);
   });
 
-  ipcMain.handle('notes:delete', async (_event, id) => {
+  handleChange('notes:delete', async (_event, id) => {
     const deleted = notes.deleteNote(parseId(id));
     // Previously the recording stayed on disk forever after its note was deleted.
     if (deleted?.file_path) {
@@ -528,19 +693,42 @@ function registerIpcHandlers() {
 
   /* daily to-do lists */
   ipcMain.handle('todos:list', (_event, day) => todos.listTodos(parseDay(day)));
-  ipcMain.handle('todos:create', (_event, day, text) => todos.createTodo(parseDay(day), parseTodoText(text)));
-  ipcMain.handle('todos:update', (_event, id, patch) =>
+  handleChange('todos:create', (_event, day, text) => todos.createTodo(parseDay(day), parseTodoText(text)));
+  handleChange('todos:update', (_event, id, patch) =>
     todos.updateTodo(parseId(id), {
       text: patch?.text === undefined ? undefined : parseTodoText(patch.text),
       done: patch?.done === undefined ? undefined : Boolean(patch.done),
     })
   );
-  ipcMain.handle('todos:delete', (_event, id) => todos.deleteTodo(parseId(id)));
-  ipcMain.handle('todos:clear-done', (_event, day) => todos.clearDone(parseDay(day)));
+  handleChange('todos:delete', (_event, id) => todos.deleteTodo(parseId(id)));
+  handleChange('todos:clear-done', (_event, day) => todos.clearDone(parseDay(day)));
   ipcMain.handle('todos:open-before', (_event, day) => todos.countOpenBefore(parseDay(day)));
-  ipcMain.handle('todos:carry-over', (_event, day) => todos.carryOver(parseDay(day)));
+  handleChange('todos:carry-over', (_event, day) => todos.carryOver(parseDay(day)));
 
-  ipcMain.handle('audio:save', async (_event, data, title, durationSeconds) => {
+  /* reminders */
+  ipcMain.handle('reminders:list', () => reminders.listReminders());
+  ipcMain.handle('reminders:due', () => reminders.listDue());
+  handleChange('reminders:create', (_event, text, remindAt) => {
+    const created = reminders.createReminder(parseReminderText(text), parseReminderTime(remindAt));
+    afterReminderChange();
+    return created;
+  });
+  handleChange('reminders:update', (_event, id, patch) => {
+    const updated = reminders.updateReminder(parseId(id), {
+      text: patch?.text === undefined ? undefined : parseReminderText(patch.text),
+      remindAt: patch?.remindAt === undefined ? undefined : parseReminderTime(patch.remindAt),
+      done: patch?.done === undefined ? undefined : Boolean(patch.done),
+    });
+    afterReminderChange();
+    return updated;
+  });
+  handleChange('reminders:delete', (_event, id) => {
+    const deleted = reminders.deleteReminder(parseId(id));
+    afterReminderChange();
+    return deleted;
+  });
+
+  handleChange('audio:save', async (_event, data, title, durationSeconds) => {
     const buffer = toBuffer(data);
     if (!buffer || buffer.length === 0) throw new Error('Invalid audio payload');
     if (buffer.length > MAX_AUDIO_BYTES) throw new Error('Recording is too large');
@@ -578,6 +766,9 @@ function registerAudioProtocol() {
 
 /* ---------- lifecycle ---------- */
 
+// Development only: a separate data folder, e.g. to run a second "PC" when testing sync.
+if (!app.isPackaged && process.env.QC_USER_DATA) app.setPath('userData', path.resolve(process.env.QC_USER_DATA));
+
 if (process.platform === 'win32') app.setAppUserModelId(APP_USER_MODEL_ID);
 
 if (!app.requestSingleInstanceLock()) {
@@ -600,6 +791,15 @@ if (!app.requestSingleInstanceLock()) {
     createTray();
     registerShortcuts();
     refreshTrayMenu(); // reflect any shortcut that could not be registered
+    reminderScheduler.start(onRemindersDue); // also raises reminders missed while the app was closed
+    syncService.start({
+      getWindow: () => mainWindow ?? undefined,
+      onStatus: (status) => sendToRenderer('sync:status-changed', status),
+      onDataChanged: () => {
+        afterReminderChange();
+        sendToRenderer('data:changed');
+      },
+    });
 
     app.on('activate', showWindow);
   });
@@ -612,6 +812,8 @@ if (!app.requestSingleInstanceLock()) {
   app.on('will-quit', () => {
     globalShortcut.unregisterAll();
     tray?.destroy();
+    reminderScheduler.stop();
+    syncService.stop();
     closeDb();
   });
 }

@@ -4,6 +4,7 @@ const { app } = require('electron');
 
 const DEFAULTS = {
   shortcutsEnabled: true,
+  syncRecordings: true,
 };
 
 let cache;

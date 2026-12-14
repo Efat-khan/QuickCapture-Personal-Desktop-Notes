@@ -1,7 +1,7 @@
 {
   "name": "quickcapture",
   "productName": "QuickCapture",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "description": "Capture text notes, voice notes and daily to-dos from a tiny always-on-top widget.",
   "author": {
     "name": "Efat-Khan"
@@ -16,6 +16,7 @@
     "dev:desktop": "wait-on tcp:5173 && electron . --dev",
     "build": "vite build",
     "lint": "oxlint",
+    "test": "node --test tests/*.test.cjs",
     "preview": "vite preview",
     "start": "electron .",
     "icons": "electron scripts/generate-icons.cjs",

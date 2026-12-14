@@ -137,6 +137,9 @@ export function TodoPanel({ notify, onClose }) {
     };
   }, [day, today, reloadToken, notify]);
 
+  // Another PC changed something.
+  useEffect(() => api.sync.onDataChanged(() => setReloadToken((value) => value + 1)), []);
+
   const updateItems = useCallback((change) => setLoaded((previous) => ({ ...previous, items: change(previous.items) })), []);
 
   const addTask = async (event) => {
@@ -159,7 +162,7 @@ export function TodoPanel({ notify, onClose }) {
   // Optimistic: the checkbox flips immediately and is rolled back if saving fails.
   const toggleTask = useCallback(
     async (todo) => {
-      const replaceWith = (next) => (list) => list.map((item) => (item.id === todo.id ? next : item));
+      const replaceWith = (next) => (list) => list.map((item) => (item.id === todo.id ? next : item)).filter(Boolean);
       updateItems(replaceWith({ ...todo, done: !todo.done }));
       try {
         updateItems(replaceWith(await api.todos.update(todo.id, { done: !todo.done })));
@@ -173,7 +176,7 @@ export function TodoPanel({ notify, onClose }) {
 
   const editTask = useCallback(
     async (todo, text) => {
-      const replaceWith = (next) => (list) => list.map((item) => (item.id === todo.id ? next : item));
+      const replaceWith = (next) => (list) => list.map((item) => (item.id === todo.id ? next : item)).filter(Boolean);
       updateItems(replaceWith({ ...todo, text }));
       try {
         updateItems(replaceWith(await api.todos.update(todo.id, { text })));

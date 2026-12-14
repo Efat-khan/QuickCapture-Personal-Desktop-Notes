@@ -38,10 +38,71 @@ const MIGRATIONS = [
     );
     CREATE INDEX IF NOT EXISTS idx_todos_day ON todos(day, done, position);
   `,
+  // 4: reminders. Times are UTC ISO strings (sort correctly as text). `fired_at` is set once the
+  // alert has been shown; `done_at` once the user has dealt with it.
+  `
+    CREATE TABLE IF NOT EXISTS reminders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      text TEXT NOT NULL,
+      remind_at TEXT NOT NULL,
+      fired_at TEXT,
+      done_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_reminders_open ON reminders(done_at, remind_at);
+  `,
+  // 5: sync between computers. `uid` identifies a record on every PC (integer ids differ per PC).
+  // Tombstones remember deletions, so another PC can't bring a deleted record back. Triggers keep
+  // both up to date whichever query inserts or deletes.
+  `
+    ALTER TABLE notes ADD COLUMN uid TEXT;
+    ALTER TABLE notes ADD COLUMN synced_updated_at TEXT; -- the version last shared with Google Drive
+    ALTER TABLE todos ADD COLUMN uid TEXT;
+    ALTER TABLE reminders ADD COLUMN uid TEXT;
+
+    UPDATE notes SET uid = lower(hex(randomblob(16)));
+    UPDATE todos SET uid = lower(hex(randomblob(16)));
+    UPDATE reminders SET uid = lower(hex(randomblob(16)));
+
+    CREATE UNIQUE INDEX idx_notes_uid ON notes(uid);
+    CREATE UNIQUE INDEX idx_todos_uid ON todos(uid);
+    CREATE UNIQUE INDEX idx_reminders_uid ON reminders(uid);
+
+    CREATE TABLE tombstones (
+      uid TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      file_path TEXT,
+      deleted_at TEXT NOT NULL
+    );
+    CREATE TABLE sync_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+    CREATE TRIGGER notes_uid AFTER INSERT ON notes WHEN NEW.uid IS NULL BEGIN
+      UPDATE notes SET uid = lower(hex(randomblob(16))) WHERE id = NEW.id;
+    END;
+    CREATE TRIGGER todos_uid AFTER INSERT ON todos WHEN NEW.uid IS NULL BEGIN
+      UPDATE todos SET uid = lower(hex(randomblob(16))) WHERE id = NEW.id;
+    END;
+    CREATE TRIGGER reminders_uid AFTER INSERT ON reminders WHEN NEW.uid IS NULL BEGIN
+      UPDATE reminders SET uid = lower(hex(randomblob(16))) WHERE id = NEW.id;
+    END;
+
+    CREATE TRIGGER notes_tombstone AFTER DELETE ON notes WHEN OLD.uid IS NOT NULL BEGIN
+      INSERT OR REPLACE INTO tombstones (uid, kind, file_path, deleted_at)
+      VALUES (OLD.uid, 'notes', OLD.file_path, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+    END;
+    CREATE TRIGGER todos_tombstone AFTER DELETE ON todos WHEN OLD.uid IS NOT NULL BEGIN
+      INSERT OR REPLACE INTO tombstones (uid, kind, deleted_at)
+      VALUES (OLD.uid, 'todos', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+    END;
+    CREATE TRIGGER reminders_tombstone AFTER DELETE ON reminders WHEN OLD.uid IS NOT NULL BEGIN
+      INSERT OR REPLACE INTO tombstones (uid, kind, deleted_at)
+      VALUES (OLD.uid, 'reminders', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+    END;
+  `,
 ];
 
-function runMigrations() {
-  const db = getDb();
+function runMigrations(db = getDb()) {
   const currentVersion = db.pragma('user_version', { simple: true });
 
   for (let version = currentVersion; version < MIGRATIONS.length; version += 1) {

@@ -7,6 +7,8 @@ export const RecordingItem = memo(function RecordingItem({ note, onShowFile, onR
   const [draft, setDraft] = useState('');
   // Guards against committing twice (Enter + blur) or after Escape cancelled the edit.
   const activeRef = useRef(false);
+  // The note whose audio failed to load. A reloaded note is a new object, so it is tried again.
+  const [missingNote, setMissingNote] = useState(null);
 
   const startEditing = () => {
     activeRef.current = true;
@@ -83,7 +85,14 @@ export const RecordingItem = memo(function RecordingItem({ note, onShowFile, onR
           </button>
         </div>
       </div>
-      {note.file_path && <audio controls src={audioSrc(note.file_path)} preload="none" />}
+      {note.file_path &&
+        (missingNote === note ? (
+          <span className="rec-meta">
+            This recording isn&apos;t on this PC yet. It arrives with sync if recordings are included.
+          </span>
+        ) : (
+          <audio controls src={audioSrc(note.file_path)} preload="none" onError={() => setMissingNote(note)} />
+        ))}
     </li>
   );
 });
